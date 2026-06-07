@@ -1,205 +1,165 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
 
+const SCRAPER_KEY = process.env.SCRAPER_API_KEY || '';
+
+async function fetchPage(url) {
+  const scraperUrl = `https://api.scraperapi.com/?api_key=${SCRAPER_KEY}&url=${encodeURIComponent(url)}&country_code=de&render=false`;
+  const res = await axios.get(scraperUrl, { timeout: 60000 });
+  return res.data;
+}
+
+// Mobile.de marka ID'leri
+const MAKE_IDS = {
+  'Volkswagen': '25200', 'BMW': '3500', 'Mercedes-Benz': '17200',
+  'Audi': '1900', 'Toyota': '24100', 'Ford': '9000',
+  'Hyundai': '11600', 'Kia': '12600', 'Škoda': '22900',
+  'Renault': '21000', 'Peugeot': '19400', 'SEAT': '22200',
+  'Opel': '18700', 'Citroën': '5600', 'Dacia': '6100',
+  'Mazda': '16600', 'Nissan': '18300', 'Fiat': '8600',
+  'Volvo': '25400', 'Tesla': '23600', 'Porsche': '20100',
+  'Land Rover': '13900', 'Jeep': '12100', 'Honda': '11000',
+  'Mitsubishi': '17600', 'Subaru': '23000', 'Suzuki': '23100',
+  'MINI': '17400', 'Alfa Romeo': '600', 'Lexus': '14300',
+  'Cupra': '94', 'DS': '97', 'Smart': '23200', 'MG': '114',
+};
+
 function buildMobileDeUrl(config) {
-  const params = new URLSearchParams();
+  const makeId = MAKE_IDS[config.brand] || '';
+  const params = new URLSearchParams({
+    isSearchRequest: 'true',
+    scopeId: 'C',
+    sortField: 'PRICE',
+    sortOrder: 'ASCENDING',
+    pageNumber: '1',
+    pageSize: '20',
+  });
 
-  params.set('isSearchRequest', 'true');
-  params.set('scopeId', 'C');
-
-  // Marka
-  if (config.brand) params.set('makeModelVariant1.makeId', getMakeId(config.brand));
+  if (makeId) params.set('makeModelVariant1.makeId', makeId);
   if (config.model) params.set('makeModelVariant1.modelDescription', config.model);
-
   if (config.minPrice > 0) params.set('minPrice', config.minPrice);
   if (config.maxPrice < 999999) params.set('maxPrice', config.maxPrice);
   if (config.minYear > 1990) params.set('minFirstRegistrationDate', `${config.minYear}-01-01`);
   if (config.maxYear < 2025) params.set('maxFirstRegistrationDate', `${config.maxYear}-12-31`);
 
-  // Yakıt
-  const fuelMap = {
-    'benzin': 'PETROL',
-    'dizel': 'DIESEL',
-    'elektrik': 'ELECTRICITY',
-    'hybrid': 'HYBRID',
-    'lpg': 'LPG',
-    'phev': 'HYBRID',
-  };
-  config.fuels.forEach(f => {
-    const code = fuelMap[f.toLowerCase()];
-    if (code) params.append('fuel', code);
-  });
+  const fuelMap = { 'benzin': 'PETROL', 'dizel': 'DIESEL', 'elektrik': 'ELECTRICITY', 'hybrid': 'HYBRID', 'lpg': 'LPG' };
+  config.fuels.forEach(f => { const c = fuelMap[f]; if (c) params.append('fuel', c); });
 
-  // Kasa
-  const bodyMap = {
-    'hatchback': 'SMALL_CAR',
-    'sedan': 'SEDAN',
-    'kombi': 'ESTATE_CAR',
-    'suv': 'SUV',
-    'coupe': 'COUPE',
-    'cabrio': 'CONVERTIBLE',
-    'van': 'MINIBUS',
-    'pickup': 'PICKUP',
-    'mpv': 'MINIBUS',
-  };
-  config.bodies.forEach(b => {
-    const code = bodyMap[b.toLowerCase()];
-    if (code) params.append('category', code);
-  });
+  const bodyMap = { 'hatchback': 'SMALL_CAR', 'sedan': 'SEDAN', 'kombi': 'ESTATE_CAR', 'suv': 'SUV', 'coupe': 'COUPE', 'cabrio': 'CONVERTIBLE', 'van': 'MINIBUS', 'pickup': 'PICKUP' };
+  config.bodies.forEach(b => { const c = bodyMap[b]; if (c) params.append('category', c); });
 
-  params.set('sortField', 'PRICE');
-  params.set('sortOrder', 'ASCENDING');
-  params.set('pageNumber', '1');
-  params.set('pageSize', '20');
-
-  return `https://www.mobile.de/auto/search?${params.toString()}`;
+  return `https://suchen.mobile.de/fahrzeuge/search.html?${params.toString()}`;
 }
 
 async function scrapeMobileDE(config) {
   const url = buildMobileDeUrl(config);
-  console.log(`[Mobile.de] Taranan URL: ${url}`);
+  console.log(`[Mobile.de] URL: ${url}`);
 
-  const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept-Language': 'de-DE,de;q=0.9',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Referer': 'https://www.mobile.de/',
-  };
-
-  const response = await axios.get(url, {
-    headers,
-    timeout: 15000,
-  });
-
-  const $ = cheerio.load(response.data);
+  const html = await fetchPage(url);
+  const $ = cheerio.load(html);
   const listings = [];
 
-  // Mobile.de listing kartları
-  const selectors = [
-    '[data-testid="result-item"]',
-    '.result-item',
-    'article.result-item',
-    '.cBox-body--resultitem',
-    'li.result-item',
-  ];
+  // JSON-LD veya window.__INITIAL_STATE__ dene
+  let parsed = false;
 
-  let cards = $();
-  for (const sel of selectors) {
-    cards = $(sel);
-    if (cards.length > 0) break;
-  }
-
-  if (cards.length === 0) cards = $('article');
-
-  console.log(`[Mobile.de] ${cards.length} kart bulundu`);
-
-  cards.each((i, el) => {
-    try {
-      const card = $(el);
-
-      // URL
-      let itemUrl = card.find('a[href*="/auto/"]').first().attr('href')
-        || card.find('a').first().attr('href') || '';
-      if (itemUrl && !itemUrl.startsWith('http')) {
-        itemUrl = 'https://www.mobile.de' + itemUrl;
-      }
-      if (!itemUrl) return;
-
-      // Başlık
-      const title = card.find('h2, h3, [class*="title"], [data-testid*="title"]').first().text().trim();
-
-      // Fiyat
-      const priceText = card.find('[class*="price"], [data-testid*="price"]').first().text().trim();
-      const price = parsePrice(priceText);
-
-      // Detaylar
-      const allText = card.text();
-      let year = null;
-      let km = null;
-
-      const yearMatch = allText.match(/\b(19|20)\d{2}\b/);
-      if (yearMatch) year = parseInt(yearMatch[0]);
-
-      const kmMatch = allText.match(/([\d.,]+)\s*km/i);
-      if (kmMatch) km = kmMatch[0].trim();
-
-      // Konum
-      const location = card.find('[class*="location"], [class*="city"]').first().text().trim() || null;
-
-      // Filtreler
-      if (price !== null && (price < config.minPrice || price > config.maxPrice)) return;
-      if (year && (year < config.minYear || year > config.maxYear)) return;
-      if (title && title.toLowerCase().indexOf(config.brand.toLowerCase()) === -1) return;
-
-      listings.push({
-        id: `md_${i}_${Date.now()}`,
-        platform: 'mobilede',
-        platformLabel: 'Mobile.de',
-        url: itemUrl,
-        title: title || 'Başlık yok',
-        price,
-        year,
-        km,
-        location,
-        description: allText.substring(0, 200),
-        image: card.find('img').first().attr('src') || null,
-      });
-    } catch (e) {
-      // geç
-    }
-  });
-
-  // Next.js data fallback
-  if (listings.length === 0) {
-    const jsonListings = extractFromJson($, config);
-    listings.push(...jsonListings);
-  }
-
-  console.log(`[Mobile.de] ${listings.length} ilan parse edildi`);
-  return listings;
-}
-
-function extractFromJson($, config) {
-  const listings = [];
-  try {
-    const scripts = $('script[type="application/json"], script#__NEXT_DATA__');
-    scripts.each((_, el) => {
+  // window.__SEARCH_RESULT__ veya benzeri
+  const scriptTags = $('script:not([src])').map((_, el) => $(el).html()).get();
+  for (const script of scriptTags) {
+    if (script.includes('"items"') || script.includes('"listings"') || script.includes('"price"')) {
       try {
-        const data = JSON.parse($(el).html());
-        const items = findListingsInObject(data);
-        items.forEach((item, i) => {
-          if (!item.price && !item.title) return;
-          listings.push({
-            id: `md_json_${i}`,
-            platform: 'mobilede',
-            platformLabel: 'Mobile.de',
-            url: item.url || item.link || `https://www.mobile.de/auto/${item.id || ''}`,
-            title: item.title || item.name || `${item.make || ''} ${item.model || ''}`.trim(),
-            price: item.price ? parsePrice(String(item.price)) : null,
-            year: item.year || item.firstRegistration?.year || null,
-            km: item.mileage ? `${item.mileage} km` : null,
-            location: item.city || item.location || null,
-            description: item.description || '',
-            image: item.image || null,
-          });
+        const match = script.match(/\{.*\}/s);
+        if (match) {
+          const data = JSON.parse(match[0]);
+          const items = findItems(data);
+          if (items.length > 0) {
+            console.log(`[Mobile.de] JSON'dan ${items.length} ilan`);
+            items.forEach((item, i) => {
+              const make = item.make?.displayName || item.make || '';
+              if (make && config.brand && make.toLowerCase() !== config.brand.toLowerCase()) return;
+              listings.push(parseItem(item, i));
+            });
+            parsed = true;
+            break;
+          }
+        }
+      } catch (e) {}
+    }
+  }
+
+  // HTML fallback
+  if (!parsed) {
+    console.log('[Mobile.de] HTML parse...');
+    const selectors = ['[data-testid="result-item"]', '.result-item', 'article', '.cBox-body--resultitem'];
+    let cards = $();
+    for (const sel of selectors) { cards = $(sel); if (cards.length > 0) break; }
+
+    console.log(`[Mobile.de] ${cards.length} HTML kart`);
+
+    cards.each((i, el) => {
+      if (i >= 20) return;
+      try {
+        const card = $(el);
+        let itemUrl = card.find('a[href*="/fahrzeuge/"], a[href*="/auto/"]').first().attr('href') || card.find('a').first().attr('href') || '';
+        if (itemUrl && !itemUrl.startsWith('http')) itemUrl = 'https://suchen.mobile.de' + itemUrl;
+        if (!itemUrl) return;
+
+        const title = card.find('h2, h3, [class*="title"]').first().text().trim();
+        if (title && config.brand && !title.toLowerCase().includes(config.brand.toLowerCase())) return;
+
+        const allText = card.text();
+        const priceText = card.find('[class*="price"]').first().text().trim();
+        const price = parsePrice(priceText || allText);
+        const yearMatch = allText.match(/\b(19|20)\d{2}\b/);
+        const kmMatch = allText.match(/([\d.,]+)\s*km/i);
+
+        listings.push({
+          id: `md_${i}_${Date.now()}`,
+          platform: 'mobilede',
+          platformLabel: 'Mobile.de',
+          url: itemUrl,
+          title: title || 'Başlık yok',
+          price,
+          year: yearMatch ? parseInt(yearMatch[0]) : null,
+          km: kmMatch ? kmMatch[0] : null,
+          location: card.find('[class*="location"], [class*="city"]').first().text().trim() || null,
+          description: allText.substring(0, 200),
+          image: card.find('img').first().attr('src') || null,
         });
       } catch (e) {}
     });
-  } catch (e) {}
+  }
+
+  console.log(`[Mobile.de] ${listings.length} ilan döndürülüyor`);
   return listings;
 }
 
-function findListingsInObject(obj, depth = 0) {
-  if (depth > 6 || !obj) return [];
-  if (Array.isArray(obj)) {
-    if (obj.length > 0 && (obj[0]?.price || obj[0]?.title || obj[0]?.make)) return obj;
-    return obj.flatMap(item => findListingsInObject(item, depth + 1));
-  }
+function parseItem(item, i) {
+  return {
+    id: `md_json_${i}_${Date.now()}`,
+    platform: 'mobilede',
+    platformLabel: 'Mobile.de',
+    url: item.relativeUrl ? `https://suchen.mobile.de${item.relativeUrl}` : (item.url || ''),
+    title: item.description || `${item.make?.displayName || ''} ${item.model?.displayName || ''}`.trim(),
+    price: item.price?.grossAmount || item.price?.amount || parsePrice(String(item.price || '')),
+    year: item.firstRegistration?.year || item.constructionYear || null,
+    km: item.mileage?.value ? `${item.mileage.value.toLocaleString('de-DE')} km` : null,
+    location: item.seller?.address?.city || null,
+    description: item.description || '',
+    image: item.images?.[0]?.uri || item.previewImageUrl || null,
+  };
+}
+
+function findItems(obj, depth = 0) {
+  if (depth > 5 || !obj) return [];
+  if (Array.isArray(obj) && obj.length > 0 && (obj[0]?.price || obj[0]?.make || obj[0]?.description)) return obj;
   if (typeof obj === 'object') {
-    for (const key of ['listings', 'results', 'items', 'ads', 'vehicles', 'data']) {
+    for (const key of ['items', 'listings', 'results', 'ads', 'vehicles', 'searchResults']) {
       if (Array.isArray(obj[key]) && obj[key].length > 0) return obj[key];
     }
-    return Object.values(obj).flatMap(v => findListingsInObject(v, depth + 1));
+    for (const v of Object.values(obj)) {
+      const found = findItems(v, depth + 1);
+      if (found.length > 0) return found;
+    }
   }
   return [];
 }
@@ -212,24 +172,6 @@ function parsePrice(text) {
   if (isNaN(num)) num = parseFloat(cleaned.replace(/,/g, ''));
   if (isNaN(num) || num < 100 || num > 999999) return null;
   return Math.round(num);
-}
-
-// Mobile.de marka ID'leri (en yaygın markalar)
-function getMakeId(brand) {
-  const makes = {
-    'Volkswagen': '25200', 'BMW': '3500', 'Mercedes-Benz': '17200',
-    'Audi': '1900', 'Toyota': '24100', 'Ford': '9000',
-    'Hyundai': '11600', 'Kia': '12600', 'Škoda': '22900',
-    'Renault': '21000', 'Peugeot': '19400', 'SEAT': '22200',
-    'Opel': '18700', 'Citroën': '5600', 'Dacia': '6100',
-    'Mazda': '16600', 'Nissan': '18300', 'Fiat': '8600',
-    'Volvo': '25400', 'Tesla': '23600', 'Porsche': '20100',
-    'Land Rover': '13900', 'Jeep': '12100', 'Honda': '11000',
-    'Mitsubishi': '17600', 'Subaru': '23000', 'Suzuki': '23100',
-    'MINI': '17400', 'Alfa Romeo': '600', 'Lexus': '14300',
-    'Cupra': '94', 'DS': '97',
-  };
-  return makes[brand] || brand;
 }
 
 module.exports = { scrapeMobileDE };
